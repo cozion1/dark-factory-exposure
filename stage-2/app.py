@@ -121,14 +121,18 @@ _PARSERS = {"plain": _plain, "wren": _wren, "heron": _heron, "crane": _crane}
 
 
 @functools.lru_cache(maxsize=1 << 18)
-def parse_version(eco, text):
-    """Sort key of a version of an ecosystem, or None when the text is not one."""
-    if not isinstance(text, str) or len(text) > LONGEST or not text.isascii():
-        return None
+def _parse_cached(eco, text):
     try:
         return _PARSERS[eco](text)
     except ValueError:
         return None
+
+
+def parse_version(eco, text):
+    """Sort key of a version of an ecosystem, or None when the text is not one."""
+    if not isinstance(text, str) or len(text) > LONGEST or not text.isascii():
+        return None
+    return _parse_cached(eco, text)
 
 
 # --------------------------------------------------------------------------- validation
@@ -211,7 +215,7 @@ def check_reset_body(b):
         if not is_id(d["deployment_id"]) or d["deployment_id"] in dep_ids:
             raise invalid("deployment_id must be a unique id")
         dep_ids.add(d["deployment_id"])
-        if d["team_id"] not in team_ids:
+        if not isinstance(d["team_id"], str) or d["team_id"] not in team_ids:
             raise invalid("deployment team_id must be a listed team")
         check_criticality(d["criticality"])
         check_windows(d["windows"])
@@ -699,7 +703,12 @@ class Engine:
         name = segs[1] if len(segs) == 2 else None
         if name == "reset" and method == "POST":
             body = parse_json(raw)
-            check_reset_body(body)
+            try:
+                check_reset_body(body)
+            except ApiError:
+                raise
+            except Exception:  # pylint: disable=broad-except
+                raise invalid("malformed body")
             self.journal.compact({"t": "reset", "body": body})
             self.st = State.from_reset(body)
             return 204, None
@@ -732,7 +741,12 @@ class Engine:
             status, obj = route["run"](st, caller, args, query, None)
             return status, obj, False
         body = parse_json(raw)
-        route["validate"](body)
+        try:
+            route["validate"](body)
+        except ApiError:
+            raise
+        except Exception:  # pylint: disable=broad-except
+            raise invalid("malformed body")
         if key is None or not (1 <= len(key) <= 200):
             raise invalid("Idempotency-Key header must be 1 to 200 characters")
         sig, cbody = f"{method} {path}", canon(body)
