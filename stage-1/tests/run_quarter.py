@@ -1,5 +1,5 @@
-import sys, time
-sys.path.insert(0, r"C:\df\starfield-buildathon-2026\challenges\exposure\test")
+import os, sys, time
+sys.path.insert(0, os.environ["EXPOSURE_TEST_DIR"])
 import world_1 as w
 base, seed, size = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 kw = w.largest() if size == "large" else {}
