@@ -22,6 +22,7 @@ UINT_RE = re.compile(r"[0-9]+")
 EXPORT_FORMAT = "exposure-state"
 EXPORT_VERSION = 1
 PLAN_POLICY = os.environ.get("PLAN_POLICY", "smart")
+GAP_POW = float(os.environ.get("GAP_POW", "0.4"))
 
 
 # --------------------------------------------------------------------------- errors
@@ -364,6 +365,10 @@ class Journal:
         os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(directory, "journal.log")
         self.fd = None
+        self.cv = threading.Condition()
+        self.buf = bytearray()
+        self.queued = self.durable = 0     # records queued / records on disk
+        self.flushing = False
 
     def load(self):
         """Parsed records; a torn final line (never acknowledged) is cut off."""
@@ -403,15 +408,45 @@ class Journal:
             os.close(dfd)
 
     def append(self, rec):
+        """Queue a record (call under the engine lock, so order is processing order)."""
         data = (json.dumps(rec, separators=(",", ":")) + "\n").encode()
-        view = memoryview(data)
-        while view:
-            n = os.write(self.fd, view)
-            view = view[n:]
-        os.fsync(self.fd)
+        with self.cv:
+            self.buf += data
+            self.queued += 1
+
+    def wait(self, seq):
+        """Block until every record up to `seq` is on disk; the first waiter flushes the whole
+        queue with one write and one fsync (group commit)."""
+        with self.cv:
+            while self.durable < seq:
+                if self.flushing:
+                    self.cv.wait()
+                    continue
+                self.flushing = True
+                data, target = bytes(self.buf), self.queued
+                self.buf.clear()
+                self.cv.release()
+                try:
+                    view = memoryview(data)
+                    while view:
+                        n = os.write(self.fd, view)
+                        view = view[n:]
+                    os.fsync(self.fd)
+                finally:
+                    self.cv.acquire()
+                    self.flushing = False
+                    if self.durable < target:
+                        self.durable = target
+                    self.cv.notify_all()
 
     def compact(self, rec):
-        """Atomically replace the journal by a single record."""
+        """Atomically replace the journal by a single record. Queued records are superseded:
+        the snapshot already holds the state they would have produced."""
+        with self.cv:
+            while self.flushing:
+                self.cv.wait()
+            self.buf.clear()
+            self.durable = self.queued
         tmp = self.path + ".tmp"
         data = (json.dumps(rec, separators=(",", ":")) + "\n").encode()
         with open(tmp, "wb") as f:
@@ -940,7 +975,7 @@ def plan_upgrades(st, day, slots):
             if best is None:
                 continue
             net = best[0][0]
-            pri = net * gap if net > 0 else net
+            pri = net * (gap ** GAP_POW) if net > 0 else net
             items.append((-pri, dep_id, pkg, best[1]))
     items.sort()
     return [{"deployment_id": dep_id, "package": pkg, "version": ver}
@@ -1074,6 +1109,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with LOCK:
                 status, obj = ENGINE.process(self.command, parts.path, query, auth, key, raw)
+                seq = ENGINE.journal.queued
+            ENGINE.journal.wait(seq)
         except Exception:  # pylint: disable=broad-except
             import traceback
             traceback.print_exc()

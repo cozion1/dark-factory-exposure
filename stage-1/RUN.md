@@ -29,3 +29,12 @@ replayed (a torn, never-acknowledged final line is discarded). `POST /_test/rese
 `POST /_test/reset`, `GET /_test/export`, `POST /_test/import` (no token required). The export
 document is the service's own format (`format: exposure-state`, with a checksum); anything else
 imported is `422 validation_failed` and changes nothing.
+
+## Own tests
+
+`tests/edge_checks.py <base-url>` exercises validation, check order, idempotency, pagination,
+tokens, export/import and 50-way concurrency against a running service (stdlib only).
+`tests/run_quarter.py <base-url> <seed> small|large` plays a generated quarter with the
+harness simulator (`EXPOSURE_TEST_DIR` = the harness `challenges/exposure/test` folder; needs
+`httpx`) and audits every answer. `PLAN_POLICY=baseline` runs the spec's §14 policy instead of
+the default planner (for comparing losses).
