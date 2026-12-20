@@ -28,7 +28,7 @@ EXPORT_FORMAT = "exposure-state"
 EXPORT_VERSION = 3
 READABLE_VERSIONS = (1, 2, 3)
 GAP_POW = float(os.environ.get("GAP_POW", "0.4"))
-TOUCH_BLOCKERS = os.environ.get("PLAN_TOUCH", "0") == "1"
+TOUCH_BLOCKERS = os.environ.get("PLAN_TOUCH", "1") == "1"
 ECOS = ("plain", "wren", "heron", "crane")
 LONGEST = 64
 
@@ -314,6 +314,10 @@ class State:
         self.highest = 0
         self.idem = {}           # (caller, key) -> (path, canonical body, status, response)
         self.runs_cache = {}     # (eco, pkg) -> profile runs
+        self.ver = 0             # bumped by every request that changes anything
+        self.asof_cache = {}     # day -> (ver, highest, rows, keys, summary): the fleet at its end
+        self.tops_cache = {}     # (deployment, scans so far) -> tops
+        self.aids_cache = {}     # deployment -> (count, sorted advisory ids)
         self.pepoch = {}         # package -> bumped by its releases, advisories and yanks
         self.noset = {}          # (deployment, package) -> (stamp, {package: epoch}): no upgrade set
 
@@ -421,8 +425,8 @@ class State:
                     stack.extend(edges[node])
         return {P: sorted(names) for P, names in via.items()}
 
-    def packages_at(self, dep_id, t):
-        """(packages as the latest scan up to day t reported, that scan's day or None)."""
+    def scan_count(self, dep_id, t):
+        """How many of the deployment's scans were reported on a day up to t."""
         hist = self.dep_scans[dep_id]
         lo, hi = 0, len(hist)
         while lo < hi:
@@ -431,10 +435,32 @@ class State:
                 lo = mid + 1
             else:
                 hi = mid
+        return lo
+
+    def packages_at(self, dep_id, t):
+        """(packages as the latest scan up to day t reported, that scan's day or None)."""
+        lo = self.scan_count(dep_id, t)
         if lo == 0:
             return {}, None
-        day, items = hist[lo - 1]
+        day, items = self.dep_scans[dep_id][lo - 1]
         return {(e, p): v for e, p, v in items}, day
+
+    def tops_at(self, dep_id, t):
+        """`tops` of the packages the deployment ran at the end of day t (kept: scans are
+        only ever appended, so the answer for a scan never changes)."""
+        key = (dep_id, self.scan_count(dep_id, t))
+        got = self.tops_cache.get(key)
+        if got is None:
+            got = self.tops_cache[key] = self.tops(self.packages_at(dep_id, t)[0])
+        return got
+
+    def sorted_aids(self, dep_id):
+        """The advisories the deployment has had exposures to, in order."""
+        ivs = self.ivs[dep_id]
+        got = self.aids_cache.get(dep_id)
+        if got is None or got[0] != len(ivs):
+            got = self.aids_cache[dep_id] = (len(ivs), sorted(ivs))
+        return got[1]
 
     def setting_at(self, dep_id, t):
         """(criticality, windows) at the end of day t."""
@@ -902,8 +928,10 @@ class Engine:
             if body["day"] < st.highest:
                 raise ApiError(409, "stale_time", "day is lower than the highest accepted day")
             status, obj = route["run"](st, caller, args, body, None)
-            if status in (200, 201) and body["day"] > st.highest:
-                st.highest = body["day"]
+            if status in (200, 201):
+                st.ver += 1
+                if body["day"] > st.highest:
+                    st.highest = body["day"]
         except ApiError as e:
             status, obj = e.status, e.body()
         st.idem[(caller, key)] = (sig, cbody, status, obj)
@@ -1337,7 +1365,7 @@ def exposure_rows(st, dep_id, t):
                    st.adv[aid]["exploited_day"] is not None, st.highest > rec[3])
         return
     ivs = st.ivs[dep_id]
-    for aid in sorted(ivs):
+    for aid in st.sorted_aids(dep_id):
         for iv in ivs[aid]:
             text = iv.at(t)
             if text is not None:
@@ -1345,6 +1373,36 @@ def exposure_rows(st, dep_id, t):
                 yield (aid, iv.P, text, iv.opened, iv.fix_by,
                        ed is not None and ed <= t, t > iv.fix_by)
                 break
+
+
+def fleet_at(st, t):
+    """The exposures open at the end of day t, with their `via`, in listing order, and the
+    summary of that day: ([row], [(deployment, advisory)], summary). A day before the highest
+    accepted one can no longer change, so it is kept; the highest day is kept until the next
+    change."""
+    got = st.asof_cache.get(t)
+    if got is not None and (t < got[1] or got[0] == st.ver):
+        return got[2], got[3], got[4]
+    rows, keys = [], []
+    n = overdue = exploited = risk = 0
+    for dep_id in st.dep_order:
+        crit = st.setting_at(dep_id, t)[0]
+        via = None
+        for aid, P, version, opened, fix_by, flag, late in exposure_rows(st, dep_id, t):
+            if via is None:
+                via = st.tops_at(dep_id, t)
+            rows.append((dep_id, aid, P, version, opened, fix_by, flag, late, via.get(P, [])))
+            keys.append((dep_id, aid))
+            n += 1
+            overdue += late
+            exploited += flag
+            risk += st.weight(crit, st.adv[aid], fix_by, t)
+    summary = {"day": t, "open_exposures": n, "overdue": overdue,
+               "exploited_open": exploited, "risk": risk}
+    if len(st.asof_cache) >= 4:
+        st.asof_cache.pop(next(iter(st.asof_cache)))
+    st.asof_cache[t] = (st.ver, st.highest, rows, keys, summary)
+    return rows, keys, summary
 
 
 def run_list_exposures(st, caller, args, query, _):
@@ -1387,8 +1445,7 @@ def run_list_exposures(st, caller, args, query, _):
                 more = True
                 break
             if via is None:
-                pk = st.dep[dep_id]["packages"] if t is None else st.packages_at(dep_id, t)[0]
-                via = st.tops(pk)
+                via = st.tops(st.dep[dep_id]["packages"]) if t is None else st.tops_at(dep_id, t)
             out.append(expo_obj(dep_id, aid, P, row[2], row[3], row[4], row[5], row[6],
                                 via.get(P, [])))
         if more:
@@ -1398,7 +1455,9 @@ def run_list_exposures(st, caller, args, query, _):
 
 def run_summary(st, caller, args, query, _):
     t = parse_as_of(st, query_params(query, ("as_of",)))
-    day = st.highest if t is None else t
+    if t is not None:
+        return 200, dict(fleet_at(st, t)[2])
+    day = st.highest
     n = overdue = exploited = risk = 0
     for dep_id in st.dep_order:
         crit = st.dep[dep_id]["criticality"] if t is None else st.setting_at(dep_id, t)[0]
@@ -1450,6 +1509,7 @@ class DepPlan:
                 if T in self.run:
                     self.inc.setdefault(T, {})[P] = (lo, hi)
         self.moved = {}                 # package -> release index, upgrades already in the plan
+        self.truncated = False          # the last search was cut short before it found a set
         self.rnet = {}
         self.version = 0                # how many sets have been added for this deployment
         self._newer = {}
@@ -1532,7 +1592,7 @@ class DepPlan:
                 return False
         return self.problem(chosen) is None
 
-    def candidates(self, X, remaining, only_adv=None, keep=None, exhaustive=False):
+    def candidates(self, X, remaining, only_adv=None, keep=None, exhaustive=False, cap=None):
         """Sets of upgrades of this deployment that close an exposure of X, which rule 3
         allows to join the plan together and whose cost fits `remaining` slots: the best few,
         as [(value, ((package, release index), ...))], and the packages the search met.
@@ -1564,7 +1624,8 @@ class DepPlan:
                 closing.append((r, range(end, max(start, r0 + 1) - 1, -1)))
             if only_adv is None:
                 pl.closing[ckey] = closing
-        singles_first = pl.fast or exhaustive
+        singles_first = pl.fast or exhaustive or cap is not None or pl.late()
+        search = None
         lo_in = hi_in = None            # what the holders that require X accept, together
         for h_lo, h_hi in (self.inc.get(X) or {}).values():
             if h_lo is not None and (lo_in is None or h_lo > lo_in):
@@ -1575,41 +1636,47 @@ class DepPlan:
         moved, run = self.moved, self.run
         a_idx = bisect.bisect_left(keys, lo_in) if lo_in is not None else 0
         b_idx = bisect.bisect_left(keys, hi_in) if hi_in is not None else len(keys)
-        # upgrades of X alone
-        for r, idxs in (closing if singles_first else ()):
-            for i in range(min(idxs.start, b_idx - 1), max(idxs.stop + 1, a_idx) - 1, -1):
-                if yanked[i]:
-                    continue
-                if (1 if plain or (X, i) not in bundles else 0) > remaining:
-                    continue
-                ok = True
-                v = keys[i]
-                if (lo_in is not None and v < lo_in) or (hi_in is not None and v >= hi_in):
-                    ok = False
-                else:
-                    for name, lo, hi in reqs[i][1]:
-                        T = (X[0], name)
-                        j = moved.get(T)
-                        if j is not None:
-                            tv = self.st.rel[T].keys[j]
-                        else:
-                            rr = run.get(T)
-                            tv = rr[1] if rr else None
-                        if tv is None or (lo is not None and tv < lo) or (hi is not None and tv >= hi):
-                            ok = False
-                            if TOUCH_BLOCKERS:
-                                touched.add(T)
-                            break
-                if ok:
-                    found.append(({X: i}, self.net(X, i, r)))
+        def singles():
+            """Upgrades of X alone: the newest release of each closing run that fits."""
+            for r, idxs in closing:
+                for i in range(min(idxs.start, b_idx - 1), max(idxs.stop + 1, a_idx) - 1, -1):
+                    if yanked[i]:
+                        continue
+                    if (1 if plain or (X, i) not in bundles else 0) > remaining:
+                        continue
+                    ok = True
+                    v = keys[i]
+                    if (lo_in is not None and v < lo_in) or (hi_in is not None and v >= hi_in):
+                        ok = False
+                        if TOUCH_BLOCKERS:
+                            touched.update(self.inc[X])
+                    else:
+                        for name, lo, hi in reqs[i][1]:
+                            T = (X[0], name)
+                            j = moved.get(T)
+                            if j is not None:
+                                tv = self.st.rel[T].keys[j]
+                            else:
+                                rr = run.get(T)
+                                tv = rr[1] if rr else None
+                            if tv is None or (lo is not None and tv < lo) or (hi is not None and tv >= hi):
+                                ok = False
+                                if TOUCH_BLOCKERS:
+                                    touched.add(T)
+                                break
+                    if ok:
+                        found.append(({X: i}, self.net(X, i, r)))
+                        break
+                if len(found) >= (pl.keep_fast if pl.fast else pl.enough):
                     break
-            if len(found) >= (pl.keep_fast if pl.fast else pl.enough):
-                break
+        if singles_first:
+            singles()
         if not found:
             search = {"found": found, "seen": set(), "touched": touched, "nodes": 0,
                       "at": None, "remaining": remaining,
-                      "cap": 200000 if exhaustive else (0 if pl.late() else pl.cheap_nodes),
-                      "exh": exhaustive,
+                      "cap": 200000 if exhaustive else (cap if cap is not None else
+                                                        0 if pl.late() else pl.cheap_nodes),
+                      "exh": exhaustive or cap is not None,
                       "halt": False}
             # sets with the fewest upgrades first: deepen the limit until some set is found
             for size in (range(1, 64) if singles_first else (64,)):
@@ -1636,6 +1703,9 @@ class DepPlan:
                             break
                 if found or not search["cut"] or self.stop(search):
                     break
+        if not found and not singles_first:
+            singles()                   # the bounded search missed what a plain upgrade does
+        self.truncated = bool(not found and search is not None and search["halt"])
         scored = []
         for chosen, v in found:
             if v is None:
@@ -1709,8 +1779,9 @@ class Planner:
     keep = 3
     keep_fast = int(os.environ.get("PLAN_KEEP_FAST", "1"))
     cheap_nodes = int(os.environ.get("PLAN_CHEAP", "60"))
-    hard = float(os.environ.get("PLAN_HARD", "0.5"))        # wall seconds before only single upgrades
-    deadline = float(os.environ.get("PLAN_DEADLINE", "0.5"))    # wall seconds for exhaustive searches
+    mid_nodes = int(os.environ.get("PLAN_MID", "600"))       # nodes per pair of the first look
+    hard = float(os.environ.get("PLAN_HARD", "0.6"))        # wall seconds before only single upgrades
+    deadline = float(os.environ.get("PLAN_DEADLINE", "0.65"))    # wall seconds for exhaustive searches
     budget = float(os.environ.get("PLAN_BUDGET", "0.1"))    # seconds of CPU for the best sets
     extra_nodes = int(os.environ.get("PLAN_EXTRA", "10"))
     enough = int(os.environ.get("PLAN_ENOUGH", "3"))
@@ -1791,16 +1862,16 @@ class Planner:
                     return False
             return True
 
-        def compute(dep_id, X, exhaustive=False):
+        def compute(dep_id, X, exhaustive=False, cap=None):
             if not self.fast and time.process_time() - t_a > self.budget:
                 self.fast = True
             dp = self.deps[dep_id]
             g = gen[(dep_id, X)] = gen.get((dep_id, X), 0) + 1
-            if exhaustive and time.monotonic() - self.started > self.deadline:
-                exhaustive = False          # out of time: the bounded search must do
+            if (exhaustive or cap is not None) and time.monotonic() - self.started > self.deadline:
+                return 0                    # out of time: what is known has to do
             found, touch[(dep_id, X)] = dp.candidates(X, self.slots - self.used,
-                                                      exhaustive=exhaustive)
-            if exhaustive and not found and not dp.moved:
+                                                      exhaustive=exhaustive, cap=cap)
+            if exhaustive and not found and not dp.moved and not dp.truncated:
                 st.noset[(dep_id, X)] = (dp.d["stamp"], {P: st.pepoch.get(P, 0)
                                                          for P in touch[(dep_id, X)]},
                                          self.slots - self.used)
@@ -1845,7 +1916,7 @@ class Planner:
             for a later pass), without re-ranking after every set."""
             entries = sorted(heap)
             heap.clear()
-            for _ in range(4):
+            for _ in range(60):
                 later, progress = [], False
                 for rk, dep_id, X, items, sv, ver, g in entries:
                     if (dep_id, X) not in pending or gen[(dep_id, X)] != g:
@@ -1856,6 +1927,7 @@ class Planner:
                             compute(dep_id, X)
                             later.extend(heap)
                             heap.clear()
+                            progress = progress or bool(later)
                             continue
                         ver = dp.version
                     cost = self.marginal(items)
@@ -1864,8 +1936,14 @@ class Planner:
                         if remaining > 0 or cost == 0:
                             later.append((rk, dep_id, X, items, sv, ver, g))
                         continue
-                    take(dep_id, dp, items, cost)
+                    _, moved_now = take(dep_id, dp, items, cost)
                     progress = True
+                    # pairs of this deployment whose search met a package that moved start again
+                    for other in sorted(by_dep[dep_id]):
+                        if touch[other] & moved_now:
+                            compute(*other)
+                            later.extend(heap)
+                            heap.clear()
                 if not progress and not later:
                     break
                 entries = sorted(later)
@@ -1911,28 +1989,34 @@ class Planner:
                         compute(*other)
         drain()
         t_c = time.process_time()
-        # rule 4: while slots are left, every pending pair gets an exhaustive look for a set
+        # rule 4: while slots are left, every pending pair is looked at again: first with a
+        # generous bound, which finds the small sets quickly, then exhaustively
         verified = {}
-        while self.slots - self.used > 0:
-            progress = False
-            for pair in sorted(pending):
-                dp = self.deps[pair[0]]
-                if pair not in pending or verified.get(pair) == dp.version:
-                    continue
-                if known_none(pair) and not (dp.moved.keys() & touch[pair]):
-                    verified[pair] = dp.version
-                    continue
-                before = applied
-                if compute(pair[0], pair[1], True):
-                    drain()
-                if applied == before:
-                    verified[pair] = dp.version
-                else:
-                    progress = True
-                    if self.slots - self.used == 0:
-                        break
-            if not progress:
-                break
+        for exhaustive in (False, True):
+            while self.slots - self.used > 0:
+                progress = False
+                for pair in sorted(pending):
+                    dp = self.deps[pair[0]]
+                    if pair not in pending or verified.get((pair, exhaustive)) == dp.version:
+                        continue
+                    if known_none(pair) and not (dp.moved.keys() & touch[pair]):
+                        verified[(pair, exhaustive)] = dp.version
+                        continue
+                    before = applied
+                    if exhaustive:
+                        n = compute(pair[0], pair[1], True)
+                    else:
+                        n = compute(pair[0], pair[1], cap=self.mid_nodes)
+                    if n:
+                        drain()
+                    if applied == before:
+                        verified[(pair, exhaustive)] = dp.version
+                    else:
+                        progress = True
+                        if self.slots - self.used == 0:
+                            break
+                if not progress:
+                    break
         if os.environ.get("PLAN_TIMING"):
             print("timing initial", round(t_b - t_a, 3), "drain", round(t_c - t_b, 3), "verify",
                   round(time.process_time() - t_c, 3), flush=True)

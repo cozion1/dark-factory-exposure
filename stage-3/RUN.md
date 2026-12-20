@@ -19,7 +19,7 @@ curl http://127.0.0.1:8080/health
 | `DATA_DIR` | `/data` | Directory holding the durable journal (`journal.log`). Declared as a `VOLUME`; it survives `docker restart` / `docker kill` + `docker start`. |
 | `GAP_POW`  | `0.4`   | Tuning of the planner's next-window weighting (leave as is). |
 | `PLAN_POLICY` | (unset) | `baseline` runs an approximation of the spec's starting policy instead of the default planner (for comparing losses; slow). |
-| `PLAN_ENOUGH`, `PLAN_EXTRA`, `PLAN_CHEAP`, `PLAN_BUDGET`, `PLAN_HARD`, `PLAN_DEADLINE` | `3`, `10`, `60`, `0.1`, `0.5`, `0.5` | Bounds of the planner's search (leave as is): sets kept and extra nodes once a first set is found; nodes of the first, bounded search per exposure; CPU seconds spent on the best order before the plan is taken in one ranked pass; wall seconds after which no repair search is started; wall seconds for the exhaustive rule-4 completion. |
+| `PLAN_ENOUGH`, `PLAN_EXTRA`, `PLAN_CHEAP`, `PLAN_MID`, `PLAN_BUDGET`, `PLAN_HARD`, `PLAN_DEADLINE` | `3`, `10`, `60`, `600`, `0.1`, `0.6`, `0.65` | Bounds of the planner's search (leave as is): sets kept and extra nodes once a first set is found; nodes of the first, bounded search per exposure and of the second look after the ranked pass; CPU seconds spent on the best order before the plan is taken in one ranked pass; wall seconds after which no repair search is started; wall seconds for the exhaustive rule-4 completion. |
 
 ## What stage 3 adds
 
@@ -43,6 +43,8 @@ curl http://127.0.0.1:8080/health
   2 (stage-1 / stage-2 exports). After such an import the history before the document's highest
   day is unknown, so `as_of` below that day is `422`; from that day on it works.
 * Journal records for plans carry the plan, so restart replay does not search again.
+* `as_of` reads: the fleet of a past day is kept (summary), listings walk the interval history
+  lazily with cached `via` and sorted keys, so concurrent reads of different days stay cheap.
 * A package's "no closing set exists" result is remembered per deployment and package until a scan
   or change of that deployment, or a release, yank or advisory of a package the search met.
 * Plans in very large worlds are bounded in time (see the knobs above): past the budget the
