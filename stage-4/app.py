@@ -28,6 +28,8 @@ EXPORT_FORMAT = "exposure-state"
 EXPORT_VERSION = 4
 READABLE_VERSIONS = (1, 2, 3, 4)
 GAP_POW = float(os.environ.get("GAP_POW", "0.4"))
+SLOW_LOG = float(os.environ.get("SLOW_LOG", "0"))
+VERIFY = os.environ.get("STAGE4_VERIFY") == "1"
 TOUCH_BLOCKERS = os.environ.get("PLAN_TOUCH", "1") == "1"
 ECOS = ("plain", "wren", "heron", "crane")
 LONGEST = 64
@@ -267,17 +269,15 @@ class Rel:
 class ScanRec:
     """One accepted scan: what a deployment ran from its moment (day, aseq) until the next
     scan after it."""
-    __slots__ = ("dep", "day", "aseq", "items", "pk", "_via")
+    __slots__ = ("dep", "day", "aseq", "key", "items", "pk", "vk", "_via")
 
     def __init__(self, dep, day, aseq, items):
         self.dep, self.day, self.aseq = dep, day, aseq
+        self.key = (day, aseq)
         self.items = items                              # ((eco, package, version), ...) in order
         self.pk = {(e, p): v for e, p, v in items}
+        self.vk = {(e, p): parse_version(e, v) for e, p, v in items}   # the versions' sort keys
         self._via = None
-
-    @property
-    def key(self):
-        return (self.day, self.aseq)
 
     def via(self, st):
         """For each package the scan reports, the names of the top-level packages above it."""
@@ -287,22 +287,12 @@ class ScanRec:
 
 
 class Iv:
-    """One exposure from the day it opens to the day it closes, with what each scan since
-    said of it."""
-    __slots__ = ("P", "opened", "closed", "vers")
+    """One exposure, from the day it opens to the day it closes. What the deployment ran
+    meanwhile is read off its scans."""
+    __slots__ = ("P", "opened", "closed")
 
-    def __init__(self, P, opened, version, scan):
+    def __init__(self, P, opened):
         self.P, self.opened, self.closed = P, opened, None
-        self.vers = [(opened, version, scan)]            # (day, version text, scan)
-
-    def at(self, t):
-        """The (version text, scan) visible at the end of day t, or None when not open then."""
-        if self.opened > t or (self.closed is not None and self.closed <= t):
-            return None
-        for day, text, scan in reversed(self.vers):
-            if day <= t:
-                return text, scan
-        return self.vers[0][1], self.vers[0][2]
 
 
 def cover_at(adv, key):
@@ -326,29 +316,18 @@ def sev_on(adv, day):
     return sev
 
 
-def step_pair(st, dep_id, aid, pr, day, scan, cover, current):
-    """Bring the pair (deployment, advisory) up to a moment of day `day`, where the deployment
-    runs what `scan` says and the advisory has `cover`. `pr` is [intervals, open interval];
-    `current` is the map of open exposures to keep, or None for a scratch replay."""
-    adv = st.adv[aid]
-    P = (adv["ecosystem"], adv["package"])
-    text = scan.pk.get(P) if scan is not None else None
-    holds = text is not None and cover is not None \
-        and covers(cover[0], parse_version(P[0], text))
+def step_pair(aid, P, pr, day, vk, cover, current):
+    """Bring a pair (deployment, advisory) up to a moment of day `day`, where the deployment
+    runs the version with sort key `vk` of the advisory's package (None: not at all) and the
+    advisory has `cover`. `pr` is [intervals, open interval]; `current` is the map of open
+    exposures to keep, or None for a scratch replay."""
     iv = pr[1]
-    if holds:
+    if vk is not None and cover is not None and covers(cover[0], vk):
         if iv is None:
-            iv = pr[1] = Iv(P, day, text, scan)
+            iv = pr[1] = Iv(P, day)
             pr[0].append(iv)
             if current is not None:
                 current[aid] = iv
-        else:
-            vers = iv.vers
-            if vers[-1][0] == day:
-                vers.pop()
-            if not vers or vers[-1][1] != text \
-                    or vers[-1][2].via(st).get(P) != scan.via(st).get(P):
-                vers.append((day, text, scan))
     elif iv is not None:
         iv.closed = day
         pr[1] = None
@@ -356,26 +335,45 @@ def step_pair(st, dep_id, aid, pr, day, scan, cover, current):
             current.pop(aid, None)
 
 
-def replay_pair(st, dep_id, aid, scans):
-    """The intervals of one pair worked out from the deployment's `scans` (sorted by moment)
-    and the advisory's own events: [intervals, open interval]."""
+def scan_runs(scans):
+    """For each package, where what a deployment runs of it changes: [(moment, day, version
+    sort key or None when it is not run)] over the deployment's `scans` (sorted by moment)."""
+    runs, last = {}, {}
+    for scan in scans:
+        pk = scan.pk
+        for P, text in pk.items():
+            if last.get(P) != text:
+                runs.setdefault(P, []).append((scan.key, scan.day, scan.vk[P]))
+                last[P] = text
+        for P in [P for P, text in last.items() if text is not None and P not in pk]:
+            runs[P].append((scan.key, scan.day, None))
+            last[P] = None
+    return runs
+
+
+def replay_pair(st, aid, runs):
+    """The intervals of one pair worked out from the deployment's changes of what it runs
+    of the package (`scan_runs`) and the advisory's own events: [intervals, open interval]."""
     adv = st.adv[aid]
+    P = (adv["ecosystem"], adv["package"])
     cev = adv["cev"]
+    ch = runs.get(P, ())
     pr = [[], None]
     i = j = 0
-    scan = None
+    vk = None
     cover = None
-    n, m = len(scans), len(cev)
+    n, m = len(ch), len(cev)
     while i < n or j < m:
-        if j >= m or (i < n and scans[i].key < cev[j][0]):
-            scan = scans[i]
+        if j >= m or (i < n and ch[i][0] < cev[j][0]):
+            day, vk = ch[i][1], ch[i][2]
             i += 1
-            day = scan.day
         else:
             cover = cev[j][1]
             day = cev[j][0][0]
             j += 1
-        step_pair(st, dep_id, aid, pr, day, scan, cover, None)
+        if pr[1] is None and (cover is None or vk is None):
+            continue                    # nothing holds and nothing can start to
+        step_pair(aid, P, pr, day, vk, cover, None)
     return pr
 
 
@@ -593,19 +591,43 @@ class State:
         """Work all the deployment's exposures out again from its scans and the advisories'
         revisions, moment by moment."""
         scans = self.sc[dep_id]
+        runs = scan_runs(scans)
         aids = set()
-        for scan in scans:
-            for P in scan.pk:
-                aids.update(self.adv_by_pkg.get(P, ()))
+        for P in runs:
+            aids.update(self.adv_by_pkg.get(P, ()))
         self.pairs[dep_id] = {}
         self.cur[dep_id] = {}
         self.aids_cache.pop(dep_id, None)
         for aid in aids:
-            pr = replay_pair(self, dep_id, aid, scans)
+            pr = replay_pair(self, aid, runs)
             if pr[0]:
                 self.pairs[dep_id][aid] = pr
                 if pr[1] is not None:
                     self.cur[dep_id][aid] = pr[1]
+
+    def late_rebuild(self, dep_id, scan):
+        """A scan came in below the deployment's later ones: work out again the pairs of the
+        packages it runs differently from the scan before it (the rest are as they were)."""
+        sc = self.sc[dep_id]
+        i = sc.index(scan)
+        prev = sc[i - 1].pk if i else {}
+        runs = scan_runs(sc)
+        aids = set()
+        for P in set(scan.pk) | set(prev):
+            if scan.pk.get(P) != prev.get(P):
+                aids.update(self.adv_by_pkg.get(P, ()))
+        pairs, cur = self.pairs[dep_id], self.cur[dep_id]
+        for aid in aids:
+            pr = replay_pair(self, aid, runs)
+            if pr[0]:
+                pairs[aid] = pr
+            else:
+                pairs.pop(aid, None)
+            if pr[1] is not None:
+                cur[aid] = pr[1]
+            else:
+                cur.pop(aid, None)
+        self.aids_cache.pop(dep_id, None)
 
     def advisory_event(self, aid, day):
         """An advisory changed at the highest moment: bring every deployment that runs its
@@ -616,7 +638,7 @@ class State:
         for dep_id in self.dep_order:
             sc = self.sc[dep_id]
             if sc and (P in sc[-1].pk or aid in self.cur[dep_id]):
-                step_pair(self, dep_id, aid, self.pair_of(dep_id, aid), day, sc[-1], cover,
+                step_pair(aid, P, self.pair_of(dep_id, aid), day, sc[-1].vk.get(P), cover,
                           self.cur[dep_id])
 
     def setting_at(self, dep_id, t):
@@ -1063,7 +1085,7 @@ class Engine:
         if name == "export" and method == "GET":
             return 200, self.st.export_doc()
         if name == "import" and method == "POST":
-            doc = parse_json(raw)
+            doc = parse_json(raw, strict=False)
             try:
                 st = State.from_doc(doc)
             except (ValueError, KeyError, TypeError, AttributeError, IndexError, ApiError):
@@ -1123,7 +1145,7 @@ class Engine:
         return status, obj, True
 
 
-def parse_json(raw):
+def parse_json(raw, strict=True):
     def no_dups(pairs):
         out = {}
         for k, v in pairs:
@@ -1135,7 +1157,7 @@ def parse_json(raw):
     def no_const(c):
         raise ValueError(c)
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=no_dups,
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=no_dups if strict else None,
                           parse_constant=no_const)
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise invalid("malformed body")
@@ -1409,6 +1431,23 @@ def v_scan(b, args=None):
         seen.add((eco, p["package"]))
 
 
+def snapshot_pairs(pairs):
+    return {aid: [[(iv.P, iv.opened, iv.closed) for iv in pr[0]], pr[1] is not None]
+            for aid, pr in pairs.items() if pr[0]}
+
+
+def check_rebuild(st, dep_id):
+    """Debugging aid (STAGE4_VERIFY=1): the partial rebuild gives what a full one gives."""
+    got = snapshot_pairs(st.pairs[dep_id])
+    cur = {a: i.opened for a, i in st.cur[dep_id].items()}
+    st.rebuild_dep(dep_id)
+    want = snapshot_pairs(st.pairs[dep_id])
+    if got != want or cur != {a: i.opened for a, i in st.cur[dep_id].items()}:
+        diff = [a for a in set(got) | set(want) if got.get(a) != want.get(a)]
+        print("REBUILD MISMATCH", dep_id, diff[:5], flush=True)
+        raise AssertionError("partial rebuild differs")
+
+
 def run_scan(st, caller, d, b, _):
     new = {}
     for p in b["packages"]:
@@ -1422,7 +1461,9 @@ def run_scan(st, caller, d, b, _):
     late = day < st.highest
     last = st.add_scan(dep_id, scan)
     if late or not last:
-        st.rebuild_dep(dep_id)          # it changes what the deployment ran from its own moment
+        st.late_rebuild(dep_id, scan)   # it changes what the deployment ran from its own moment
+        if VERIFY:
+            check_rebuild(st, dep_id)
         st.late_scans.append(scan)
         st.asof_cache.clear()
     else:
@@ -1431,8 +1472,10 @@ def run_scan(st, caller, d, b, _):
         for P in scan.pk:
             aids.update(st.adv_by_pkg.get(P, ()))
         for aid in aids:
-            step_pair(st, dep_id, aid, st.pair_of(dep_id, aid), day, scan,
-                      st.adv[aid]["cev"][-1][1], cur)
+            adv = st.adv[aid]
+            P = (adv["ecosystem"], adv["package"])
+            step_pair(aid, P, st.pair_of(dep_id, aid), day, scan.vk.get(P),
+                      adv["cev"][-1][1], cur)
     return 200, {"deployment": deployment_obj(d)}
 
 
@@ -1630,31 +1673,36 @@ def expo_obj(dep_id, aid, P, version, opened, fix_by, exploited, overdue, via, a
             "exploited": exploited, "overdue": overdue, "accepted_until": accepted}
 
 
-def special_pairs(st, t, cut):
-    """For the view of day t as known before the request numbered `cut`: the deployments
-    whose exposures differ from the plain view of day t because of scans dated up to t that
-    were accepted only later (late scans), as {deployment: pairs}."""
-    key = (t, cut)
+def filtered_pairs(st, dep_id, cut):
+    """A deployment's pairs worked out from the scans accepted before request `cut` only:
+    (pairs, those scans, their days)."""
+    scans = [x for x in st.sc[dep_id] if x.aseq < cut]
+    key = (dep_id, len(scans))
     got = st.known_cache.get(key)
     if got is not None:
         return got
-    out = {}
-    for dep_id in {s.dep for s in st.late_scans if s.aseq >= cut and s.day <= t}:
-        scans = [s for s in st.sc[dep_id] if s.aseq < cut]
-        aids = set()
-        for scan in scans:
-            for P in scan.pk:
-                aids.update(st.adv_by_pkg.get(P, ()))
-        pairs = {}
-        for aid in aids:
-            pr = replay_pair(st, dep_id, aid, scans)
-            if pr[0]:
-                pairs[aid] = pr
-        out[dep_id] = pairs
-    if len(st.known_cache) >= 8:
+    runs = scan_runs(scans)
+    aids = set()
+    for P in runs:
+        aids.update(st.adv_by_pkg.get(P, ()))
+    pairs = {}
+    for aid in aids:
+        pr = replay_pair(st, aid, runs)
+        if pr[0]:
+            pairs[aid] = pr
+    got = (pairs, scans, [x.day for x in scans])
+    if len(st.known_cache) >= 64:
         st.known_cache.pop(next(iter(st.known_cache)))
-    st.known_cache[key] = out
-    return out
+    st.known_cache[key] = got
+    return got
+
+
+def special_pairs(st, t, cut):
+    """For the view of day t as known before the request numbered `cut`: the deployments
+    whose exposures differ from the plain view of day t because of scans dated up to t that
+    were accepted only later (late scans), as {deployment: (pairs, scans, days)}."""
+    return {dep_id: filtered_pairs(st, dep_id, cut)
+            for dep_id in {x.dep for x in st.late_scans if x.aseq >= cut and x.day <= t}}
 
 
 def exposure_rows(st, dep_id, t, cut=None, special=None):
@@ -1664,15 +1712,22 @@ def exposure_rows(st, dep_id, t, cut=None, special=None):
     r = st.highest if t is None else t
     if t is None:
         cur = st.cur[dep_id]
+        if not cur:
+            return
+        sc = st.sc[dep_id]
+        scan = sc[-1]
         items = [(aid, cur[aid]) for aid in sorted(cur)]
     else:
-        pairs = special.get(dep_id) if special else None
-        aids = st.sorted_aids(dep_id, pairs)
-        pairs = pairs if pairs is not None else st.pairs[dep_id]
+        sp = special.get(dep_id) if special else None
+        pairs = sp[0] if sp is not None else st.pairs[dep_id]
+        if sp is not None:
+            i = bisect.bisect_right(sp[2], t)
+            scan = sp[1][i - 1] if i else None
+        else:
+            scan = st.last_scan_at(dep_id, t)
         items = []
-        for aid in aids:
-            ivs = pairs[aid][0]
-            for iv in reversed(ivs):
+        for aid in st.sorted_aids(dep_id, pairs if sp is not None else None):
+            for iv in reversed(pairs[aid][0]):
                 if iv.opened <= t:
                     if iv.closed is None or iv.closed > t:
                         items.append((aid, iv))
@@ -1685,33 +1740,24 @@ def exposure_rows(st, dep_id, t, cut=None, special=None):
         ed = adv["exploited_day"]
         if cut is not None and ed is not None and adv["ex_aseq"] >= cut:
             ed = None
-        if t is None:
-            text, scan = iv.vers[-1][1], iv.vers[-1][2]
-        else:
-            text, scan = iv.at(t)
-        yield (aid, iv.P, text, scan, iv.opened, fix_by, ed is not None and ed <= r,
+        yield (aid, iv.P, scan.pk[iv.P], scan, iv.opened, fix_by, ed is not None and ed <= r,
                r > fix_by and acc is None, acc, sev)
 
 
-def fleet_at(st, t, cut=None):
-    """The exposures open at the end of day t, in listing order, and that day's summary:
-    ([(deployment, advisory, package, version, opened, fix_by, exploited, overdue, accepted,
-    via)], summary). A day before the highest accepted one can no longer change unless a late
-    scan or a late exploit flag comes; a view of what was known never changes."""
+def fleet_summary(st, t, cut=None):
+    """The summary of day t (as known before request `cut`). A day before the highest
+    accepted one can no longer change unless a late scan or a late exploit flag comes; a view
+    of what was known never changes."""
     cache = st.asof_cache if cut is None else st.kview_cache
     ckey = t if cut is None else (t, cut)
     got = cache.get(ckey)
     if got is not None and (cut is not None or t < got[1] or got[0] == st.ver):
-        return got[2], got[3]
+        return got[2]
     special = special_pairs(st, t, cut) if cut is not None else None
-    rows = []
     n = overdue = exploited = risk = 0
     for dep_id in st.dep_order:
         crit = st.setting_at(dep_id, t)[0]
-        for aid, P, text, scan, opened, fix_by, flag, late, acc, sev in \
-                exposure_rows(st, dep_id, t, cut, special):
-            rows.append((dep_id, aid, P, text, opened, fix_by, flag, late, acc,
-                         scan.via(st).get(P, [])))
+        for _aid, _P, _text, _scan, _opened, fix_by, flag, late, acc, sev in                 exposure_rows(st, dep_id, t, cut, special):
             n += 1
             overdue += late
             exploited += flag
@@ -1719,10 +1765,10 @@ def fleet_at(st, t, cut=None):
                 risk += crit * sev * (10 if flag else 1) * (5 if t > fix_by else 1)
     summary = {"day": t, "open_exposures": n, "overdue": overdue,
                "exploited_open": exploited, "risk": risk}
-    if len(cache) >= 4:
+    if len(cache) >= 8:
         cache.pop(next(iter(cache)))
-    cache[ckey] = (st.ver, st.highest, rows, summary)
-    return rows, summary
+    cache[ckey] = (st.ver, st.highest, summary)
+    return summary
 
 
 def parse_known(st, params, t):
@@ -1794,7 +1840,7 @@ def run_summary(st, caller, args, query, _):
     t = parse_as_of(st, params)
     cut, _known = parse_known(st, params, t)
     if t is not None:
-        return 200, dict(fleet_at(st, t, cut)[1])
+        return 200, dict(fleet_summary(st, t, cut))
     day = st.highest
     n = overdue = exploited = risk = 0
     for dep_id in st.dep_order:
@@ -1842,7 +1888,7 @@ class DepPlan:
                 self.acc.setdefault(P, set()).add(aid)
                 continue
             fix_by = iv.opened + severity_days(sev_on(st.adv[aid], day))
-            self.by.setdefault(P, {})[aid] = [P, iv.vers[-1][1], iv.opened, fix_by]
+            self.by.setdefault(P, {})[aid] = [P, d["packages"].get(P), iv.opened, fix_by]
         self.wcur, self.wtot = {}, {}   # filled when a package's values are first needed
         self.run = {}                   # package -> (release index, version key)
         self.inc = {}                   # package -> {holder: (lo, hi)} as the plan leaves it
@@ -2713,8 +2759,10 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qsl(parts.query, keep_blank_values=True)
         auth = self.headers.get("Authorization")
         key = self.headers.get("Idempotency-Key")
+        t_req = time.monotonic()
         try:
             with LOCK:
+                t_lock = time.monotonic()
                 status, obj = ENGINE.process(self.command, parts.path, query, auth, key, raw)
                 seq = ENGINE.journal.queued
             ENGINE.journal.wait(seq)
@@ -2722,6 +2770,9 @@ class Handler(BaseHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             status, obj = 500, {"error": {"code": "internal_error", "message": "internal error"}}
+        if SLOW_LOG and time.monotonic() - t_req > SLOW_LOG:
+            print(f"slow request {self.command} {self.path[:120]} {status}: "
+                  f"{time.monotonic() - t_req:.2f}s (waited {t_lock - t_req:.2f}s)", flush=True)
         ctype = "application/json"
         if obj is None:
             body = b""

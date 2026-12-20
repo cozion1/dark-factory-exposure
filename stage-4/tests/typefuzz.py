@@ -42,6 +42,11 @@ cases = [
                                   "ranges": [{"introduced": "1.0.0", "fixed": "1.1.0"}],
                                   "severity": 5, "likelihood": 5, "day": 0}),
     ("POST", "/advisories/A9/exploited", "F", {"day": 0}),
+    ("POST", "/advisories/A9/exploited", "F", {"day": 1, "since": 0}),
+    ("POST", "/advisories/A9/amendments", "F", {"day": 0, "severity": 5,
+                                                "ranges": [{"introduced": "1.0.0", "fixed": "1.1.0"}]}),
+    ("POST", "/advisories/A9/withdrawal", "F", {"day": 0}),
+    ("POST", "/acceptances", "O", {"deployment_id": "d1", "advisory_id": "A9", "until": 3, "day": 0}),
     ("POST", "/deployments/d1/scans", "S", {"day": 0, "packages": [
         {"ecosystem": "wren", "package": "libz", "version": "1.0.0"}]}),
     ("POST", "/deployments/d1/changes", "O", {"day": 0, "criticality": 2, "windows": [1, 2]}),
@@ -93,7 +98,9 @@ for method, path, tok, body in cases:
         if st >= 500:
             bad_status.append((path, mut, st))
 call("POST", "/_test/reset", reset, None, key=None)
-for q in ("as_of=%5B1%5D", "as_of=%7B%7D", "as_of=-1", "as_of=1.5", "as_of=99999999999999999999", "as_of=0&limit=%5B%5D",
+for q in ("as_of=0&known=%5B1%5D", "as_of=0&known=%7B%7D", "as_of=0&known=-1", "known=1", "known=%5B%5D",
+          "as_of=%5B%5D&known=1", "as_of=0&known=0&known=1", "as_of=0&known=99999999999999999999",
+          "as_of=%5B1%5D", "as_of=%7B%7D", "as_of=-1", "as_of=1.5", "as_of=99999999999999999999", "as_of=0&limit=%5B%5D",
           "limit=%5B1%5D", "after=%7B%7D", "ecosystem=%5B%5D", "deployment_id=%5B%5D", "limit=1&limit=2", "after=a/b/c", "x=1"):
     total += 1
     st = call("GET", "/exposures?" + q, None, "O", key=None)
@@ -101,7 +108,8 @@ for q in ("as_of=%5B1%5D", "as_of=%7B%7D", "as_of=-1", "as_of=1.5", "as_of=99999
         bad_status.append((q, st))
 for tok in ("", "Bearer", "x" * 5000):
     pass
-for path in ("/summary?as_of=%5B%5D", "/summary?as_of=zz", "/deployments/d1?as_of=%7B%7D", "/deployments/d1?as_of=-5"):
+for path in ("/summary?as_of=0&known=%5B%5D", "/summary?known=%7B%7D", "/summary?as_of=0&known=zz",
+             "/summary?as_of=%5B%5D", "/summary?as_of=zz", "/deployments/d1?as_of=%7B%7D", "/deployments/d1?as_of=-5"):
     total += 1
     st = call("GET", path, None, "O", key=None)
     if st >= 500:
