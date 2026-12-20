@@ -48,3 +48,5 @@ and `POST /_test/import` atomically replace the journal with a single snapshot r
 (ecosystems, versions, slots, yanks, freezes, dashboard served), `tests/run_quarter.py
 <base-url> <seed> small|large [stage]` (harness simulator, `EXPOSURE_TEST_DIR` = the harness
 `challenges/exposure/test` folder, needs `httpx`).
+`tests/dashboard_browser.py <base-url>` drives `/dashboard` in headless Chromium (needs
+playwright and `httpx`): empty page, bad/non-ops token, ops token, ecosystem filter, refresh.
