@@ -319,7 +319,8 @@ class State:
         self.tops_cache = {}     # (deployment, scans so far) -> tops
         self.aids_cache = {}     # deployment -> (count, sorted advisory ids)
         self.pepoch = {}         # package -> bumped by its releases, advisories and yanks
-        self.noset = {}          # (deployment, package) -> (stamp, {package: epoch}): no upgrade set
+        self.noset = {}          # (deployment, package) -> (stamp, {package: epoch}, slots): no upgrade set
+        self.midnone = {}        # the same for "none found within the bounded second look"
 
     # -- construction ---------------------------------------------------------------
 
@@ -1634,6 +1635,8 @@ class DepPlan:
                 hi_in = h_hi
         keys = rel.keys
         moved, run = self.moved, self.run
+        if TOUCH_BLOCKERS and (lo_in is not None or hi_in is not None):
+            touched.update(self.inc[X])     # what they accept decides which releases are tried
         a_idx = bisect.bisect_left(keys, lo_in) if lo_in is not None else 0
         b_idx = bisect.bisect_left(keys, hi_in) if hi_in is not None else len(keys)
         def singles():
@@ -1705,6 +1708,7 @@ class DepPlan:
                     break
         if not found and not singles_first:
             singles()                   # the bounded search missed what a plain upgrade does
+        pl.work += 1 + (search["nodes"] if search is not None else 0)
         self.truncated = bool(not found and search is not None and search["halt"])
         scored = []
         for chosen, v in found:
@@ -1722,8 +1726,7 @@ class DepPlan:
             return True
         pl, n = self.pl, sr["nodes"]
         if sr["at"] is None:
-            if n > sr["cap"] or (sr["exh"] and not n & 255
-                                 and time.monotonic() - pl.started > pl.deadline):
+            if n > sr["cap"] or (sr["exh"] and not n & 255 and pl.emergency()):
                 sr["halt"] = True
         elif n - sr["at"] > pl.extra_nodes or len(sr["found"]) >= pl.enough:
             sr["halt"] = True
@@ -1780,8 +1783,10 @@ class Planner:
     keep_fast = int(os.environ.get("PLAN_KEEP_FAST", "1"))
     cheap_nodes = int(os.environ.get("PLAN_CHEAP", "60"))
     mid_nodes = int(os.environ.get("PLAN_MID", "600"))       # nodes per pair of the first look
-    hard = float(os.environ.get("PLAN_HARD", "0.6"))        # wall seconds before only single upgrades
-    deadline = float(os.environ.get("PLAN_DEADLINE", "0.65"))    # wall seconds for exhaustive searches
+    quality_work = int(os.environ.get("PLAN_QUALITY_WORK", "3000"))   # units of the best-order search
+    hard_work = int(os.environ.get("PLAN_HARD_WORK", "250000"))       # units before no repair search starts
+    search_work = int(os.environ.get("PLAN_SEARCH_WORK", "150000"))  # units for the rule-4 completion
+    stop_after = float(os.environ.get("PLAN_STOP_AFTER", "0.7"))      # emergency wall seconds
     budget = float(os.environ.get("PLAN_BUDGET", "0.1"))    # seconds of CPU for the best sets
     extra_nodes = int(os.environ.get("PLAN_EXTRA", "10"))
     enough = int(os.environ.get("PLAN_ENOUGH", "3"))
@@ -1793,6 +1798,8 @@ class Planner:
         self.pc = {}
         self.closing = {}
         self.started = time.monotonic()
+        self.work = 0                   # pairs looked at plus nodes searched: the plan's budget
+        self.starved = False            # a search was skipped for want of budget
         self.fast = False               # set when the search for the best sets is out of time
         self.deps = {}
         for dep_id in st.dep_order:
@@ -1802,9 +1809,16 @@ class Planner:
                 continue
             self.deps[dep_id] = DepPlan(st, d, ex, day, self)
 
+    def emergency(self):
+        """The last resort: wall-clock time nearly gone (not reached in the worlds measured)."""
+        return time.monotonic() - self.started > self.stop_after
+
     def late(self):
-        """Out of time: from here on the search for sets that need repairs is not started."""
-        return time.monotonic() - self.started > self.hard
+        """Out of budget: from here on the search for sets that need repairs is not started."""
+        return self.work > self.hard_work or self.emergency()
+
+    def out_of_budget(self):
+        return self.work > self.search_work or self.emergency()
 
     def runs(self, P):
         c = self.pc.get(P)
@@ -1852,8 +1866,8 @@ class Planner:
             heapq.heappush(heap, (self.rank(sv, self.marginal(items)), dep_id, X, items, sv,
                                   ver, g))
 
-        def known_none(pair):
-            e = st.noset.get(pair)
+        def known_none(pair, table=None):
+            e = (table or st.noset).get(pair)
             if e is None or e[0] != self.deps[pair[0]].d["stamp"] or self.slots - self.used > e[2]:
                 return False
             pe = st.pepoch
@@ -1862,19 +1876,33 @@ class Planner:
                     return False
             return True
 
-        def compute(dep_id, X, exhaustive=False, cap=None):
-            if not self.fast and time.process_time() - t_a > self.budget:
+        def compute(dep_id, X, exhaustive=False, cap=None, final=False):
+            if not self.fast and self.work > self.quality_work:
                 self.fast = True
+            if not final and (exhaustive or cap is not None) and self.out_of_budget():
+                self.starved = True         # out of budget: what is known has to do
+                return 0
             dp = self.deps[dep_id]
             g = gen[(dep_id, X)] = gen.get((dep_id, X), 0) + 1
-            if (exhaustive or cap is not None) and time.monotonic() - self.started > self.deadline:
-                return 0                    # out of time: what is known has to do
-            found, touch[(dep_id, X)] = dp.candidates(X, self.slots - self.used,
-                                                      exhaustive=exhaustive, cap=cap)
-            if exhaustive and not found and not dp.moved and not dp.truncated:
-                st.noset[(dep_id, X)] = (dp.d["stamp"], {P: st.pepoch.get(P, 0)
-                                                         for P in touch[(dep_id, X)]},
-                                         self.slots - self.used)
+            remaining = self.slots - self.used
+            pair = (dep_id, X)
+            if exhaustive:
+                # searched without a slot limit: "no set exists at all" then holds for any plan
+                found, touch[pair] = dp.candidates(X, 10 ** 9, exhaustive=True)
+                if not found and not dp.moved and not dp.truncated:
+                    st.noset[pair] = (dp.d["stamp"], {P: st.pepoch.get(P, 0) for P in touch[pair]},
+                                      10 ** 9)
+                fit = [f for f in found if self.marginal(f[1]) <= remaining]
+                if found and not fit:
+                    found, more = dp.candidates(X, remaining, exhaustive=True)
+                    touch[pair] = touch[pair] | more
+                else:
+                    found = fit
+            else:
+                found, touch[pair] = dp.candidates(X, remaining, cap=cap)
+                if cap is not None and cap > 0 and not found and not dp.moved:
+                    st.midnone[pair] = (dp.d["stamp"], {P: st.pepoch.get(P, 0) for P in touch[pair]},
+                                        remaining)
             for sv, items in found:
                 entry = (dep_id, X, items, sv, dp.version, g)
                 for P, idx in items:
@@ -2002,6 +2030,9 @@ class Planner:
                     if known_none(pair) and not (dp.moved.keys() & touch[pair]):
                         verified[(pair, exhaustive)] = dp.version
                         continue
+                    if not exhaustive and known_none(pair, st.midnone)                             and not (dp.moved.keys() & touch[pair]):
+                        verified[(pair, exhaustive)] = dp.version
+                        continue
                     before = applied
                     if exhaustive:
                         n = compute(pair[0], pair[1], True)
@@ -2017,9 +2048,19 @@ class Planner:
                             break
                 if not progress:
                     break
+        if self.starved:
+            # a budget never costs a plain upgrade: one last cheap look at every pending pair
+            while self.slots - self.used > 0:
+                before = applied
+                for pair in sorted(pending):
+                    if pair in pending and compute(pair[0], pair[1], cap=0, final=True):
+                        drain()
+                if applied == before:
+                    break
         if os.environ.get("PLAN_TIMING"):
             print("timing initial", round(t_b - t_a, 3), "drain", round(t_c - t_b, 3), "verify",
-                  round(time.process_time() - t_c, 3), flush=True)
+                  round(time.process_time() - t_c, 3), "work", self.work, "starved", self.starved,
+                  "fast", self.fast, flush=True)
         out = []
         for dep_id in sorted(self.deps):
             dp = self.deps[dep_id]

@@ -19,7 +19,7 @@ curl http://127.0.0.1:8080/health
 | `DATA_DIR` | `/data` | Directory holding the durable journal (`journal.log`). Declared as a `VOLUME`; it survives `docker restart` / `docker kill` + `docker start`. |
 | `GAP_POW`  | `0.4`   | Tuning of the planner's next-window weighting (leave as is). |
 | `PLAN_POLICY` | (unset) | `baseline` runs an approximation of the spec's starting policy instead of the default planner (for comparing losses; slow). |
-| `PLAN_ENOUGH`, `PLAN_EXTRA`, `PLAN_CHEAP`, `PLAN_MID`, `PLAN_BUDGET`, `PLAN_HARD`, `PLAN_DEADLINE` | `3`, `10`, `60`, `600`, `0.1`, `0.6`, `0.65` | Bounds of the planner's search (leave as is): sets kept and extra nodes once a first set is found; nodes of the first, bounded search per exposure and of the second look after the ranked pass; CPU seconds spent on the best order before the plan is taken in one ranked pass; wall seconds after which no repair search is started; wall seconds for the exhaustive rule-4 completion. |
+| `PLAN_ENOUGH`, `PLAN_EXTRA`, `PLAN_CHEAP`, `PLAN_MID`, `PLAN_QUALITY_WORK`, `PLAN_HARD_WORK`, `PLAN_SEARCH_WORK`, `PLAN_STOP_AFTER` | `3`, `10`, `60`, `600`, `3000`, `250000`, `150000`, `0.7` | Bounds of the planner's search (leave as is). All but the last are counts of work (pairs looked at plus nodes searched), so a plan depends only on the state: sets kept and extra nodes once a first set is found; nodes of the first bounded search per exposure and of the second look; work after which the best-order search gives way to one ranked pass, after which no repair search is started, and after which the exhaustive rule-4 completion stops; and a wall-clock emergency stop in seconds that none of the measured worlds reaches. Single upgrades are always evaluated, whatever the budget. |
 
 ## What stage 3 adds
 
@@ -43,6 +43,15 @@ curl http://127.0.0.1:8080/health
   2 (stage-1 / stage-2 exports). After such an import the history before the document's highest
   day is unknown, so `as_of` below that day is `422`; from that day on it works.
 * Journal records for plans carry the plan, so restart replay does not search again.
+* `as_of` reads: the fleet of a past day is kept (summary), listings walk the interval history
+  lazily with cached `via` and sorted keys, so concurrent reads of different days stay cheap.
+* A package's "no closing set exists" result is remembered per deployment and package until a scan
+  or change of that deployment, or a release, yank or advisory of a package the search met.
+* Plans in very large worlds are bounded by work counts (see the knobs above): past the budget the
+  planner takes sets in one ranked pass and the exhaustive rule-4 completion stops, but every pending
+  pair always gets a last cheap look for a single upgrade. In a pathological world (every release
+  requiring others with narrow ranges, density 1.0, ten thousand open exposures) a closing set of
+  3-4 upgrades can then stay unfound; at requires density up to 0.9 none was missed in the runs.
 * `as_of` reads: the fleet of a past day is kept (summary), listings walk the interval history
   lazily with cached `via` and sorted keys, so concurrent reads of different days stay cheap.
 * A package's "no closing set exists" result is remembered per deployment and package until a scan
