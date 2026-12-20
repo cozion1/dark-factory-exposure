@@ -19,7 +19,7 @@ curl http://127.0.0.1:8080/health
 | `DATA_DIR` | `/data` | Directory holding the durable journal (`journal.log`). Declared as a `VOLUME`; it survives `docker restart` / `docker kill` + `docker start`. |
 | `GAP_POW`  | `0.4`   | Tuning of the planner's next-window weighting (leave as is). |
 | `PLAN_POLICY` | (unset) | `baseline` runs an approximation of the spec's starting policy instead of the default planner (for comparing losses; slow). |
-| `PLAN_ENOUGH`, `PLAN_EXTRA` | `12`, `80` | Bounds of the planner's search for upgrade sets once a first set is found (leave as is). |
+| `PLAN_ENOUGH`, `PLAN_EXTRA` | `3`, `10` | Bounds of the planner's search for upgrade sets once a first set is found (leave as is). |
 
 ## What stage 3 adds
 
@@ -58,4 +58,4 @@ export/import), `tests/stage2_checks.py <url>`, `tests/edge_checks.py <url>` (st
 behaviour), `tests/typefuzz.py <url>` (type confusion in every body, query and import
 document; no 5xx), `tests/run_quarter.py <url> <seed> small|large [stage [profile]]` (harness
 simulator, needs `httpx` and `EXPOSURE_TEST_DIR` = the harness `challenges/exposure/test`
-folder), `tests/dashboard_browser.py <url>` (playwright).
+folder), `tests/dashboard_browser.py <url>` (playwright), `tests/latency_world.py <seed> <requires-density> <port>` (plan latency at the data limits: 300 deployments, 3,000 releases with `requires`, 600 advisories, about 15k open exposures; the first plans must stay under the 1 s limit).
