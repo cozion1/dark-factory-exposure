@@ -9,6 +9,7 @@ service has sent survives a SIGKILL. A reset or an import rewrites the journal a
 """
 import bisect
 import functools
+import gc
 import hashlib
 import heapq
 import json
@@ -27,6 +28,7 @@ EXPORT_FORMAT = "exposure-state"
 EXPORT_VERSION = 3
 READABLE_VERSIONS = (1, 2, 3)
 GAP_POW = float(os.environ.get("GAP_POW", "0.4"))
+TOUCH_BLOCKERS = os.environ.get("PLAN_TOUCH", "0") == "1"
 ECOS = ("plain", "wren", "heron", "crane")
 LONGEST = 64
 
@@ -312,6 +314,8 @@ class State:
         self.highest = 0
         self.idem = {}           # (caller, key) -> (path, canonical body, status, response)
         self.runs_cache = {}     # (eco, pkg) -> profile runs
+        self.pepoch = {}         # package -> bumped by its releases, advisories and yanks
+        self.noset = {}          # (deployment, package) -> (stamp, {package: epoch}): no upgrade set
 
     # -- construction ---------------------------------------------------------------
 
@@ -331,7 +335,8 @@ class State:
             st.dep[d["deployment_id"]] = {
                 "deployment_id": d["deployment_id"], "team_id": d["team_id"],
                 "criticality": d["criticality"], "windows": list(d["windows"]),
-                "wset": frozenset(d["windows"]), "packages": {}, "last_scan_day": None}
+                "wset": frozenset(d["windows"]), "packages": {}, "last_scan_day": None,
+                "stamp": 0}
             st.expo[d["deployment_id"]] = {}
             st.ivs[d["deployment_id"]] = {}
             st.dep_scans[d["deployment_id"]] = []
@@ -379,6 +384,7 @@ class State:
     def add_release(self, P, text, key, day, requires=(), parsed=()):
         rel = self.rel.setdefault(P, Rel())
         rel.add(key, text, requires, parsed)
+        self.pepoch[P] = self.pepoch.get(P, 0) + 1
         self.releases.append({"ecosystem": P[0], "package": P[1], "version": text, "day": day,
                               "requires": [dict(r) for r in requires]})
         self.runs_cache.pop(P, None)
@@ -857,6 +863,8 @@ class Engine:
                 raise invalid("not a document this service produced")
             self.journal.compact({"t": "import", "doc": doc})
             self.st = st
+            gc.collect()
+            gc.freeze()
             return 204, None
         raise not_found("no such route")
 
@@ -1027,6 +1035,7 @@ def run_yank(st, caller, args, b, _):
     if rel.yanked[i]:
         raise ApiError(409, "already_yanked", "that release is already yanked")
     rel.yanked[i], rel.yank_day[i] = True, b["day"]
+    st.pepoch[P] = st.pepoch.get(P, 0) + 1
     out = {"ecosystem": P[0], "package": P[1], "version": rel.texts[i], "day": b["day"]}
     st.yanks.append(dict(out))
     return 200, {"yank": out}
@@ -1070,6 +1079,7 @@ def run_advisory(st, caller, args, b, _):
            "severity": b["severity"], "likelihood": b["likelihood"],
            "published_day": b["day"], "exploited_day": None}
     st.adv[aid] = adv
+    st.pepoch[P] = st.pepoch.get(P, 0) + 1
     rt = st.adv_rt[aid] = to_rt(eco, adv["ranges"])
     st.adv_by_pkg.setdefault(P, []).append(aid)
     st.runs_cache.pop(P, None)
@@ -1150,6 +1160,7 @@ def run_scan(st, caller, d, b, _):
             st.ivs[dep_id].setdefault(aid, []).append(iv)
             old[aid] = [P, v, day, due, iv]
     d["packages"] = new
+    d["stamp"] += 1
     d["last_scan_day"] = day
     items = tuple((e, p, v) for (e, p), v in sorted(new.items()))
     st.scans.append((dep_id, day, items))
@@ -1178,6 +1189,7 @@ def run_change(st, caller, d, b, _):
         d["wset"] = frozenset(b["windows"])
         entry["windows"] = list(b["windows"])
     st.changes.append(entry)
+    d["stamp"] += 1
     st.dep_hist[d["deployment_id"]].append((b["day"], d["criticality"], list(d["windows"])))
     return 200, {"deployment": deployment_obj(d)}
 
@@ -1426,13 +1438,9 @@ class DepPlan:
         self.by = {}                    # package -> {advisory id: exposure record}
         for aid, rec in ex.items():
             self.by.setdefault(rec[0], {})[aid] = rec
-        self.wcur, self.wtot = {}, {}
-        for P, cur in self.by.items():
-            self.wcur[P] = {aid: st.weight(self.crit, st.adv[aid], rec[3], day)
-                            for aid, rec in cur.items()}
-            self.wtot[P] = sum(self.wcur[P].values())
+        self.wcur, self.wtot = {}, {}   # filled when a package's values are first needed
         self.run = {}                   # package -> (release index, version key)
-        self.incoming = {}              # package -> [(holder, lo, hi)] from what runs now
+        self.inc = {}                   # package -> {holder: (lo, hi)} as the plan leaves it
         for P, v in d["packages"].items():
             key = parse_version(P[0], v)
             self.run[P] = (st.rel[P].find(key), key)
@@ -1440,9 +1448,8 @@ class DepPlan:
             for name, lo, hi in st.rel[P].reqs[idx][1]:
                 T = (P[0], name)
                 if T in self.run:
-                    self.incoming.setdefault(T, []).append((P, lo, hi))
+                    self.inc.setdefault(T, {})[P] = (lo, hi)
         self.moved = {}                 # package -> release index, upgrades already in the plan
-        self.moved_targets = set()      # packages the moved packages' new releases require
         self.rnet = {}
         self.version = 0                # how many sets have been added for this deployment
         self._newer = {}
@@ -1462,7 +1469,12 @@ class DepPlan:
         got = self.rnet.get((P, run))
         if got is None:
             prof = self.pl.runs(P)[0][run][0]
-            cur = self.wcur.get(P, {})
+            cur = self.wcur.get(P)
+            if cur is None:
+                st = self.st
+                cur = self.wcur[P] = {aid: st.weight(self.crit, st.adv[aid], rec[3], self.day)
+                                      for aid, rec in self.by.get(P, {}).items()}
+                self.wtot[P] = sum(cur.values())
             resid = 0
             for aid in prof:
                 resid += cur[aid] if aid in cur else self.st.weight(
@@ -1470,31 +1482,46 @@ class DepPlan:
             got = self.rnet[(P, run)] = self.wtot.get(P, 0) - resid
         return got
 
+    def apply(self, P, idx):
+        """Add the upgrade of P to release idx to this deployment's plan."""
+        rel = self.st.rel
+        for name, _, _ in rel[P].reqs[self.run[P][0]][1]:
+            holders = self.inc.get((P[0], name))
+            if holders:
+                holders.pop(P, None)
+        self.moved[P] = idx
+        for name, lo, hi in rel[P].reqs[idx][1]:
+            T = (P[0], name)
+            if T in self.run:
+                self.inc.setdefault(T, {})[P] = (lo, hi)
+
     def problem(self, chosen):
         """The first requirement left broken once `chosen` joins the plan's upgrades of this
-        deployment: (holder, required package, lo, hi), or None."""
+        deployment: (holder, required package, lo, hi), or None. The plan so far leaves every
+        requirement holding, so only requirements of or on a chosen package can break."""
         rel = self.st.rel
-        mv = {**self.moved, **chosen}
-
-        def key_of(T):
-            if T in mv:
-                return rel[T].keys[mv[T]]
-            got = self.run.get(T)
-            return got[1] if got else None
-
-        for P, idx in mv.items():
-            for name, lo, hi in rel[P].reqs[idx][1]:
+        moved, run = self.moved, self.run
+        for P, idx in chosen.items():
+            rp = rel[P]
+            for name, lo, hi in rp.reqs[idx][1]:
                 T = (P[0], name)
-                v = key_of(T)
+                j = chosen.get(T)
+                if j is None:
+                    j = moved.get(T)
+                if j is not None:
+                    v = rel[T].keys[j]
+                else:
+                    r = run.get(T)
+                    v = r[1] if r else None
                 if v is None or (lo is not None and v < lo) or (hi is not None and v >= hi):
                     return P, T, lo, hi
-        for P in mv:
-            for holder, lo, hi in self.incoming.get(P, ()):
-                if holder in mv:
-                    continue
-                v = rel[P].keys[mv[P]]
-                if (lo is not None and v < lo) or (hi is not None and v >= hi):
-                    return holder, P, lo, hi
+            holders = self.inc.get(P)
+            if holders:
+                v = rp.keys[idx]
+                for h, (lo, hi) in holders.items():
+                    if h not in chosen and ((lo is not None and v < lo)
+                                            or (hi is not None and v >= hi)):
+                        return h, P, lo, hi
         return None
 
     def valid(self, items):
@@ -1505,11 +1532,12 @@ class DepPlan:
                 return False
         return self.problem(chosen) is None
 
-    def candidates(self, X, remaining, only_adv=None, keep=None):
+    def candidates(self, X, remaining, only_adv=None, keep=None, exhaustive=False):
         """Sets of upgrades of this deployment that close an exposure of X, which rule 3
         allows to join the plan together and whose cost fits `remaining` slots: the best few,
-        as [(value, ((package, release index), ...))], and the packages the search met. The
-        search is exhaustive until a first set is found, then bounded."""
+        as [(value, ((package, release index), ...))], and the packages the search met.
+        Upgrades of X alone come first; only when none fits is the search widened to sets that
+        mend broken requirements, and then it is exhaustive until a first set is found."""
         pl = self.pl
         rel = self.st.rel[X]
         r0 = self.run[X][0]
@@ -1517,39 +1545,97 @@ class DepPlan:
         runs = pl.runs(X)[0]
         found = []                      # (set as a dict, its value or None)
         touched = {X}
-        free = X not in self.incoming and X not in self.moved_targets
+        free = not self.inc.get(X)
         reqs, yanked, bundles = rel.reqs, rel.yanked, pl.bundles
         plain = X[0] == "plain"
-        search = None
-        for r in range(len(runs) - 1, -1, -1):
-            prof, start, end = runs[r]
-            if end <= r0:
-                break
-            if only_adv is None:
-                if prof.issuperset(cur):
+        ckey = (X, r0)                  # the exposures on X follow from the release it runs
+        closing = pl.closing.get(ckey) if only_adv is None else None
+        if closing is None:
+            closing = []                # (run, release indices newest first) of the runs that close
+            for r in range(len(runs) - 1, -1, -1):
+                prof, start, end = runs[r]
+                if end <= r0:
+                    break
+                if only_adv is None:
+                    if prof.issuperset(cur):
+                        continue
+                elif only_adv not in cur or only_adv in prof:
                     continue
-            elif only_adv not in cur or only_adv in prof:
-                continue
-            for i in range(end, max(start, r0 + 1) - 1, -1):
+                closing.append((r, range(end, max(start, r0 + 1) - 1, -1)))
+            if only_adv is None:
+                pl.closing[ckey] = closing
+        singles_first = pl.fast or exhaustive
+        lo_in = hi_in = None            # what the holders that require X accept, together
+        for h_lo, h_hi in (self.inc.get(X) or {}).values():
+            if h_lo is not None and (lo_in is None or h_lo > lo_in):
+                lo_in = h_lo
+            if h_hi is not None and (hi_in is None or h_hi < hi_in):
+                hi_in = h_hi
+        keys = rel.keys
+        moved, run = self.moved, self.run
+        a_idx = bisect.bisect_left(keys, lo_in) if lo_in is not None else 0
+        b_idx = bisect.bisect_left(keys, hi_in) if hi_in is not None else len(keys)
+        # upgrades of X alone
+        for r, idxs in (closing if singles_first else ()):
+            for i in range(min(idxs.start, b_idx - 1), max(idxs.stop + 1, a_idx) - 1, -1):
                 if yanked[i]:
                     continue
-                if free and not reqs[i][1]:
-                    # nothing requires or is required: this upgrade alone is a valid set
-                    if (1 if plain or (X, i) not in bundles else 0) <= remaining:
-                        found.append(({X: i}, self.net(X, i, r)))
-                        break
+                if (1 if plain or (X, i) not in bundles else 0) > remaining:
                     continue
-                if search is None:
-                    search = {"found": found, "seen": set(), "touched": touched, "nodes": 0,
-                              "at": 0 if found else None, "remaining": remaining}
-                before = len(found)
-                self.rec(search, {X: i})
-                # versions of one run close the same exposures; one upgrade alone is the
-                # smallest set, so the rest of the run adds nothing but a choice of release
-                if any(len(c[0]) == 1 for c in found[before:]) or self.stop(search):
+                ok = True
+                v = keys[i]
+                if (lo_in is not None and v < lo_in) or (hi_in is not None and v >= hi_in):
+                    ok = False
+                else:
+                    for name, lo, hi in reqs[i][1]:
+                        T = (X[0], name)
+                        j = moved.get(T)
+                        if j is not None:
+                            tv = self.st.rel[T].keys[j]
+                        else:
+                            rr = run.get(T)
+                            tv = rr[1] if rr else None
+                        if tv is None or (lo is not None and tv < lo) or (hi is not None and tv >= hi):
+                            ok = False
+                            if TOUCH_BLOCKERS:
+                                touched.add(T)
+                            break
+                if ok:
+                    found.append(({X: i}, self.net(X, i, r)))
                     break
-            if search is not None and self.stop(search):
+            if len(found) >= (pl.keep_fast if pl.fast else pl.enough):
                 break
+        if not found:
+            search = {"found": found, "seen": set(), "touched": touched, "nodes": 0,
+                      "at": None, "remaining": remaining,
+                      "cap": 200000 if exhaustive else (0 if pl.late() else pl.cheap_nodes),
+                      "exh": exhaustive,
+                      "halt": False}
+            # sets with the fewest upgrades first: deepen the limit until some set is found
+            for size in (range(1, 64) if singles_first else (64,)):
+                search["maxsize"], search["cut"], search["seen"] = size, False, set()
+                for r, idxs in closing:
+                    if self.stop(search):
+                        break
+                    for i in idxs:
+                        if yanked[i]:
+                            continue
+                        if free and not reqs[i][1]:
+                            # nothing requires or is required: this upgrade alone is a valid set
+                            if (1 if plain or (X, i) not in bundles else 0) <= remaining:
+                                found.append(({X: i}, self.net(X, i, r)))
+                                if search["at"] is None:
+                                    search["at"] = search["nodes"]
+                                break
+                            continue
+                        before = len(found)
+                        self.rec(search, {X: i}, 1 if plain or (X, i) not in bundles else 0)
+                        # versions of one run close the same exposures; one upgrade alone is
+                        # the smallest set, so the rest of the run adds only a choice of release
+                        if any(len(c[0]) == 1 for c in found[before:]) or self.stop(search):
+                            break
+                if found or not search["cut"] or self.stop(search):
+                    break
         scored = []
         for chosen, v in found:
             if v is None:
@@ -1557,16 +1643,25 @@ class DepPlan:
             sv = v * self.gap if v > 0 else v
             scored.append((-sv, len(chosen), tuple(sorted(chosen.items()))))
         scored.sort()
-        return [(-nsv, items) for nsv, _, items in scored[:keep or pl.keep]], touched
+        return [(-nsv, items) for nsv, _, items in scored[:keep or (pl.keep_fast if pl.fast else pl.keep)]], touched
 
     def stop(self, sr):
+        """Whether the search has used what it was allowed: before a first set is found the
+        node cap (or, for an exhaustive search, the time left); after it a few more nodes."""
+        if sr["halt"]:
+            return True
         pl, n = self.pl, sr["nodes"]
         if sr["at"] is None:
-            return n > 60000 or (pl.late() and n > 4000)
-        return n - sr["at"] > pl.extra_nodes or len(sr["found"]) >= pl.enough
+            if n > sr["cap"] or (sr["exh"] and not n & 255
+                                 and time.monotonic() - pl.started > pl.deadline):
+                sr["halt"] = True
+        elif n - sr["at"] > pl.extra_nodes or len(sr["found"]) >= pl.enough:
+            sr["halt"] = True
+        return sr["halt"]
 
-    def rec(self, sr, chosen):
-        """Depth-first search for the sets that mend every broken requirement."""
+    def rec(self, sr, chosen, cost):
+        """Depth-first search for the sets that mend every broken requirement; `cost` is what
+        the upgrades of `chosen` add to the plan's slots."""
         if self.stop(sr):
             return
         key = frozenset(chosen.items())
@@ -1575,8 +1670,7 @@ class DepPlan:
             return
         seen.add(key)
         sr["nodes"] += 1
-        pl, st = self.pl, self.st
-        if pl.marginal(tuple(chosen.items())) > sr["remaining"]:
+        if cost > sr["remaining"]:
             return
         prob = self.problem(chosen)
         if prob is None:
@@ -1585,22 +1679,39 @@ class DepPlan:
                 sr["at"] = sr["nodes"]
             return
         holder, T, lo, hi = prob
-        sr["touched"].add(holder)
-        sr["touched"].add(T)
-        taken = self.moved.keys() | chosen.keys()
-        if T in self.run and T not in taken:
-            trel = st.rel[T]
+        touched = sr["touched"]
+        touched.add(holder)
+        touched.add(T)
+        if len(chosen) >= sr["maxsize"]:
+            sr["cut"] = True
+            return
+        run, moved = self.run, self.moved
+        bundles = self.pl.bundles
+        if T in run and T not in moved and T not in chosen:
+            trel = self.st.rel[T]
+            keys = trel.keys
+            plain = T[0] == "plain"
             for i in self.newer(T):
-                v = trel.keys[i]
+                v = keys[i]
                 if (lo is None or v >= lo) and (hi is None or v < hi):
-                    self.rec(sr, {**chosen, T: i})
-        if holder not in taken:
+                    chosen[T] = i
+                    self.rec(sr, chosen, cost + (1 if plain or (T, i) not in bundles else 0))
+                    del chosen[T]
+        if holder not in moved and holder not in chosen:
+            plain = holder[0] == "plain"
             for i in self.newer(holder):
-                self.rec(sr, {**chosen, holder: i})
+                chosen[holder] = i
+                self.rec(sr, chosen, cost + (1 if plain or (holder, i) not in bundles else 0))
+                del chosen[holder]
 
 
 class Planner:
     keep = 3
+    keep_fast = int(os.environ.get("PLAN_KEEP_FAST", "1"))
+    cheap_nodes = int(os.environ.get("PLAN_CHEAP", "60"))
+    hard = float(os.environ.get("PLAN_HARD", "0.5"))        # wall seconds before only single upgrades
+    deadline = float(os.environ.get("PLAN_DEADLINE", "0.5"))    # wall seconds for exhaustive searches
+    budget = float(os.environ.get("PLAN_BUDGET", "0.1"))    # seconds of CPU for the best sets
     extra_nodes = int(os.environ.get("PLAN_EXTRA", "10"))
     enough = int(os.environ.get("PLAN_ENOUGH", "3"))
 
@@ -1609,7 +1720,9 @@ class Planner:
         self.used = 0
         self.bundles = set()
         self.pc = {}
+        self.closing = {}
         self.started = time.monotonic()
+        self.fast = False               # set when the search for the best sets is out of time
         self.deps = {}
         for dep_id in st.dep_order:
             d = st.dep[dep_id]
@@ -1619,7 +1732,8 @@ class Planner:
             self.deps[dep_id] = DepPlan(st, d, ex, day, self)
 
     def late(self):
-        return time.monotonic() - self.started > 0.6
+        """Out of time: from here on the search for sets that need repairs is not started."""
+        return time.monotonic() - self.started > self.hard
 
     def runs(self, P):
         c = self.pc.get(P)
@@ -1667,65 +1781,161 @@ class Planner:
             heapq.heappush(heap, (self.rank(sv, self.marginal(items)), dep_id, X, items, sv,
                                   ver, g))
 
-        def compute(dep_id, X):
+        def known_none(pair):
+            e = st.noset.get(pair)
+            if e is None or e[0] != self.deps[pair[0]].d["stamp"] or self.slots - self.used > e[2]:
+                return False
+            pe = st.pepoch
+            for P, n in e[1].items():
+                if pe.get(P, 0) != n:
+                    return False
+            return True
+
+        def compute(dep_id, X, exhaustive=False):
+            if not self.fast and time.process_time() - t_a > self.budget:
+                self.fast = True
             dp = self.deps[dep_id]
             g = gen[(dep_id, X)] = gen.get((dep_id, X), 0) + 1
-            found, touch[(dep_id, X)] = dp.candidates(X, self.slots - self.used)
+            if exhaustive and time.monotonic() - self.started > self.deadline:
+                exhaustive = False          # out of time: the bounded search must do
+            found, touch[(dep_id, X)] = dp.candidates(X, self.slots - self.used,
+                                                      exhaustive=exhaustive)
+            if exhaustive and not found and not dp.moved:
+                st.noset[(dep_id, X)] = (dp.d["stamp"], {P: st.pepoch.get(P, 0)
+                                                         for P in touch[(dep_id, X)]},
+                                         self.slots - self.used)
             for sv, items in found:
                 entry = (dep_id, X, items, sv, dp.version, g)
                 for P, idx in items:
                     if P[0] != "plain":
                         by_bundle.setdefault((P, idx), []).append(entry)
                 push(entry)
+            return len(found)
 
+        applied = 0
+        t_a = time.process_time()
         for dep_id, X in sorted(pending):
+            if known_none((dep_id, X)):
+                touch[(dep_id, X)] = set(st.noset[(dep_id, X)][1])
+                gen[(dep_id, X)] = 0
+                continue
             compute(dep_id, X)
-        while heap:
-            rk, dep_id, X, items, sv, ver, g = heapq.heappop(heap)
-            if (dep_id, X) not in pending or gen[(dep_id, X)] != g:
-                continue
-            dp = self.deps[dep_id]
-            remaining = self.slots - self.used
-            if remaining == 0 and rk[0] >= 1:
-                break
-            if ver != dp.version:               # the deployment's plan moved since
-                if dp.valid(items):
-                    push((dep_id, X, items, sv, dp.version, g))
-                else:
-                    compute(dep_id, X)
-                continue
-            cost = self.marginal(items)
-            if cost > remaining:
-                continue
-            now = self.rank(sv, cost)
-            if now[0] == 2 and remaining == 0:
-                continue
-            if now != rk:
-                heapq.heappush(heap, (now, dep_id, X, items, sv, ver, g))
-                continue
+        t_b = time.process_time()
+        def take(dep_id, dp, items, cost):
+            """Put a set into the plan."""
+            nonlocal applied
             new_bundles = []
             for P, idx in items:
-                dp.moved[P] = idx
-                for name, _, _ in st.rel[P].reqs[idx][1]:
-                    dp.moved_targets.add((P[0], name))
+                dp.apply(P, idx)
                 if P[0] != "plain" and (P, idx) not in self.bundles:
                     self.bundles.add((P, idx))
                     new_bundles.append((P, idx))
             dp.version += 1
+            applied += 1
             self.used += cost
             moved_now = {P for P, _ in items}
             for P in moved_now:
                 pending.discard((dep_id, P))
                 by_dep[dep_id].discard((dep_id, P))
-            for bnd in new_bundles:
-                for entry in by_bundle.get(bnd, ()):
-                    e_dep, e_X = entry[0], entry[1]
-                    if (e_dep, e_X) in pending and gen[(e_dep, e_X)] == entry[5]:
-                        push(entry)
-            # pairs of this deployment whose search met a package that moved start again
-            for other in sorted(by_dep[dep_id]):
-                if touch[other] & moved_now:
-                    compute(*other)
+            return new_bundles, moved_now
+
+        def bulk():
+            """Out of time for the best order: take the sets in the order they were ranked
+            once, a few passes (a set that costs nothing once its bundle is in the plan waits
+            for a later pass), without re-ranking after every set."""
+            entries = sorted(heap)
+            heap.clear()
+            for _ in range(4):
+                later, progress = [], False
+                for rk, dep_id, X, items, sv, ver, g in entries:
+                    if (dep_id, X) not in pending or gen[(dep_id, X)] != g:
+                        continue
+                    dp = self.deps[dep_id]
+                    if ver != dp.version:
+                        if not dp.valid(items):
+                            compute(dep_id, X)
+                            later.extend(heap)
+                            heap.clear()
+                            continue
+                        ver = dp.version
+                    cost = self.marginal(items)
+                    remaining = self.slots - self.used
+                    if cost > remaining or (sv <= 0 and remaining == 0):
+                        if remaining > 0 or cost == 0:
+                            later.append((rk, dep_id, X, items, sv, ver, g))
+                        continue
+                    take(dep_id, dp, items, cost)
+                    progress = True
+                if not progress and not later:
+                    break
+                entries = sorted(later)
+                if not progress:
+                    break
+
+        def drain():
+            nonlocal applied
+            if self.fast:
+                bulk()
+                return
+            while heap:
+                rk, dep_id, X, items, sv, ver, g = heapq.heappop(heap)
+                if (dep_id, X) not in pending or gen[(dep_id, X)] != g:
+                    continue
+                dp = self.deps[dep_id]
+                remaining = self.slots - self.used
+                if remaining == 0 and rk[0] >= 1:
+                    break
+                if ver != dp.version:               # the deployment's plan moved since
+                    if not dp.valid(items):
+                        compute(dep_id, X)
+                        continue
+                    ver = dp.version
+                cost = self.marginal(items)
+                if cost > remaining:
+                    continue
+                now = self.rank(sv, cost)
+                if now[0] == 2 and remaining == 0:
+                    continue
+                if now != rk:
+                    heapq.heappush(heap, (now, dep_id, X, items, sv, ver, g))
+                    continue
+                new_bundles, moved_now = take(dep_id, dp, items, cost)
+                for bnd in new_bundles:
+                    for entry in by_bundle.get(bnd, ()):
+                        e_dep, e_X = entry[0], entry[1]
+                        if (e_dep, e_X) in pending and gen[(e_dep, e_X)] == entry[5]:
+                            push(entry)
+                # pairs of this deployment whose search met a package that moved start again
+                for other in sorted(by_dep[dep_id]):
+                    if touch[other] & moved_now:
+                        compute(*other)
+        drain()
+        t_c = time.process_time()
+        # rule 4: while slots are left, every pending pair gets an exhaustive look for a set
+        verified = {}
+        while self.slots - self.used > 0:
+            progress = False
+            for pair in sorted(pending):
+                dp = self.deps[pair[0]]
+                if pair not in pending or verified.get(pair) == dp.version:
+                    continue
+                if known_none(pair) and not (dp.moved.keys() & touch[pair]):
+                    verified[pair] = dp.version
+                    continue
+                before = applied
+                if compute(pair[0], pair[1], True):
+                    drain()
+                if applied == before:
+                    verified[pair] = dp.version
+                else:
+                    progress = True
+                    if self.slots - self.used == 0:
+                        break
+            if not progress:
+                break
+        if os.environ.get("PLAN_TIMING"):
+            print("timing initial", round(t_b - t_a, 3), "drain", round(t_c - t_b, 3), "verify",
+                  round(time.process_time() - t_c, 3), flush=True)
         out = []
         for dep_id in sorted(self.deps):
             dp = self.deps[dep_id]
@@ -1743,7 +1953,7 @@ def plan_baseline(st, day, slots):
     for dep_id, dp in pl.deps.items():
         for X, cur in dp.by.items():
             for aid, rec in cur.items():
-                rows.append((-dp.wcur[X][aid], dep_id, aid, X))
+                rows.append((-st.weight(dp.crit, st.adv[aid], rec[3], day), dep_id, aid, X))
     rows.sort()
 
     def add(dp, items):
@@ -1810,9 +2020,13 @@ def run_plan(st, caller, args, b, _):
     if b["day"] in st.plans:
         raise ApiError(409, "already_planned", "a plan for that day exists")
     t0 = time.monotonic()
-    plan = {"day": b["day"], "slots": b["slots"],
-            "upgrades": PLAN_OVERRIDE if PLAN_OVERRIDE is not None
-            else plan_upgrades(st, b["day"], b["slots"])}
+    gc.disable()                        # the search allocates a great deal that it soon drops
+    try:
+        plan = {"day": b["day"], "slots": b["slots"],
+                "upgrades": PLAN_OVERRIDE if PLAN_OVERRIDE is not None
+                else plan_upgrades(st, b["day"], b["slots"])}
+    finally:
+        gc.enable()
     took = time.monotonic() - t0
     if took > 0.25:
         print(f"slow plan day {b['day']}: {took:.2f}s, {len(plan['upgrades'])} upgrades", flush=True)
@@ -2062,6 +2276,8 @@ def main():
     port = int(os.environ.get("PORT", "8080"))
     ENGINE = Engine(os.environ.get("DATA_DIR", "/data"))
     ENGINE.recover()
+    gc.collect()
+    gc.freeze()
     srv = Server(("0.0.0.0", port), Handler)
     print(f"listening on {port}", flush=True)
     srv.serve_forever()
