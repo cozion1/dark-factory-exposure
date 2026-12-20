@@ -1412,6 +1412,11 @@ button,select{padding:.35rem .7rem}
 <button type="button" id="open" data-testid="dashboard-open">Open</button>
 <button type="button" id="refresh" data-testid="dashboard-refresh">Refresh</button>
 </div>
+<div class="bar"><label>Ecosystem
+<select id="eco" data-testid="exposures-ecosystem">
+<option value="">all</option><option value="plain">plain</option><option value="wren">wren</option>
+<option value="heron">heron</option><option value="crane">crane</option>
+</select></label></div>
 <div id="err" role="alert" data-testid="dashboard-error" hidden></div>
 <div id="fleet" hidden>
 <div class="sum">
@@ -1421,11 +1426,6 @@ button,select{padding:.35rem .7rem}
 <div><b>Exploited open</b><span data-testid="summary-exploited-open"></span></div>
 <div><b>Risk</b><span data-testid="summary-risk"></span></div>
 </div>
-<div class="bar"><label>Ecosystem
-<select id="eco" data-testid="exposures-ecosystem">
-<option value="">all</option><option value="plain">plain</option><option value="wren">wren</option>
-<option value="heron">heron</option><option value="crane">crane</option>
-</select></label></div>
 <div id="rows" data-testid="exposures"></div>
 </div>
 <script>

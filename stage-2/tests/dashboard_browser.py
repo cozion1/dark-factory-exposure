@@ -25,13 +25,24 @@ with sync_playwright() as p:
     errs = []; page.on("pageerror", lambda e: errs.append(str(e))); page.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
     reqs = []; page.on("request", lambda r: reqs.append(r.url))
     page.goto(BASE + "/dashboard")
-    for t in ("summary-day", "summary-open-exposures", "summary-overdue", "summary-exploited-open", "summary-risk", "exposures", "dashboard-error", "exposures-ecosystem"):
+    for t in ("summary-day", "summary-open-exposures", "summary-overdue", "summary-exploited-open", "summary-risk", "exposures", "dashboard-error"):
         assert not page.locator(tid(t)).is_visible(), t
+    # the filter is usable before open: no fleet, no error; open then uses it
+    assert page.locator(tid("exposures-ecosystem")).is_visible()
+    page.select_option(tid("exposures-ecosystem"), "heron")
+    page.wait_for_timeout(300)
+    assert not page.locator(tid("dashboard-error")).is_visible() and not page.locator(tid("summary-day")).is_visible()
+    assert page.locator(tid("exposures-ecosystem")).input_value() == "heron"
     # bad token
     page.fill(tid("dashboard-token"), "nope"); page.click(tid("dashboard-open"))
     expect(page.locator(tid("dashboard-error"))).to_be_visible()
     print("error text:", page.locator(tid("dashboard-error")).inner_text())
     assert not page.locator(tid("summary-day")).is_visible() and not page.locator(tid("exposures")).is_visible()
+    assert page.locator(tid("exposures-ecosystem")).is_visible()
+    page.select_option(tid("exposures-ecosystem"), "wren")      # after an error: still no error churn
+    page.wait_for_timeout(300)
+    assert not page.locator(tid("summary-day")).is_visible()
+    page.select_option(tid("exposures-ecosystem"), "heron")
     # non-ops token
     page.fill(tid("dashboard-token"), "S"); page.click(tid("dashboard-open"))
     expect(page.locator(tid("dashboard-error"))).to_be_visible()
@@ -44,6 +55,9 @@ with sync_playwright() as p:
     for k, v in s.items():
         got = page.locator(tid("summary-" + k.replace("_", "-"))).inner_text().strip()
         assert got == str(v), (k, got, v)
+    assert page.locator(tid("exposures") + " > *").count() == 2      # opened with the chosen filter (heron)
+    page.select_option(tid("exposures-ecosystem"), "")
+    page.wait_for_function("document.querySelectorAll('[data-testid=exposures] > *').length == 4")
     rows = page.locator(tid("exposures") + " > *")
     print("rows", rows.count(), [rows.nth(i).get_attribute("data-testid") for i in range(rows.count())])
     assert rows.count() == 4
