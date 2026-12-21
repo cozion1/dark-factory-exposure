@@ -17,7 +17,7 @@ Result: all four stage folders claim their stage on the event's isolated check.
 - `mandates/`: the standing instructions of the three seats (lead, builder, checker). They
   describe how each seat works, not what this task needs.
 - `room.json`: the full BAND room session of the judged run, downloaded from the BAND console
-  and left unchanged.
+  and left unchanged except for the owner's name (see "Note on room.json" below).
 - `usage.json`: the tokens each seat used, produced by `python -m harness usage`.
 - `stage-1/` to `stage-4/`: one complete service per stage, each with its own `Dockerfile`,
   `RUN.md` and source. The builder seat wrote and committed every file under these folders in
