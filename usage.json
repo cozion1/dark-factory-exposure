@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\df",
+  "sessions": 3,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 1748,
+      "cache_write": 4403686,
+      "cache_read": 323626223,
+      "output": 979372,
+      "first": "2026-12-20T10:59:57.878Z",
+      "last": "2026-12-21T00:44:29.801Z",
+      "sessions": 3
+    }
+  }
+}
